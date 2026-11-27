@@ -318,6 +318,51 @@ Do (1) for our own clients. Add (2) only if old Desktop or mobile builds have to
 
 ---
 
+## 4a. Bot framework adapters (`agent-*`): kept
+
+The 15 harnesses are built from this repo and are open source:
+- Python: ADK, AG2, Agno, Antigravity, Claude Agent SDK, CrewAI, LangGraph, Langroid,
+  LlamaIndex, Microsoft, OpenAI Agents, Pydantic AI, Strands
+- TypeScript: `agent-langgraph-ts`, `agent-mastra`
+
+None of them calls Intelligence or a CopilotKit service. Each one wraps the framework's own
+published AG-UI integration (CrewAI is a single `ag_ui_crewai` import). The mentions of Intelligence
+in `whole_thread.py`, `replay.py` and `system_prompt.py` are comments only. `COPILOTKIT_OPENAI_API`
+is only a setting name.
+
+They survive as long as the new server keeps the contract they already meet:
+
+| Contract | Where it is defined or checked |
+|---|---|
+| Serve AG-UI on a port and answer `/health` | each `agent-*/src/main.py` / `src/*.ts` |
+| Accept only requests carrying `x-openbot-agent-token` = `MANAGED_AGENT_TOKEN` | e.g. `agent-crewai/src/main.py` (`TOKEN_HEADER`) |
+| Every run carries **the whole thread** in `input.messages`, behind two system messages (the standing role, then the granted-tools summary). Harnesses keep no memory between runs. | `shared/harness_contract.py` (contract test), `whole_thread.py`, `replay.py` |
+| Model chosen by `BOT_PROVIDER` / `BOT_MODEL` and the run's model key | `shared/model_providers`, `shared/run_model_key` |
+| Governed tool calls go back to the server at `POST /api/agent-tools/call` with `AGENT_TOOL_TOKEN` | `agent-langgraph-agui/src/tool_runtime.py:604-631`, `agent-langgraph-ts` |
+| Harness registry and own tools | `shared/harnesses.json`, `harnesses.ts`, `harness-own-tools.ts`; `api/openapi/agents.yaml` |
+
+For the new server this means:
+- In Phase 1, the `ThreadStore` must rebuild the whole message list on every run, which is what
+  Intelligence did before. The server sends it with the two system messages and the token header.
+- `/api/agent-tools/call` belongs in Phase 2 with the policy gateway.
+- Run `shared/harness_contract.py` and each harness's tests against the new server in CI.
+
+---
+
+## 4b. Docker, Kubernetes and Helm
+
+| Piece | State today | Plan |
+|---|---|---|
+| `docker-compose.yml` | In the repo and open. It pulls `server`, `agent-computer` and `supervisor` from `ghcr.io/copilotkit/*` (`:82,353,444`) and runs Postgres (`pgvector/pgvector:pg17`). | **Keep the file and its network isolation** (the `data` network that keeps Postgres away from the Bots' computers). Switch the three images to `build:` from `server/`, `computer/` and `supervisor/` (or to our own registry). Remove the Intelligence variables (`:146-164,184`) and the unused `migrate` and `worker` services. |
+| Harness and management-agent Dockerfiles | In the repo, built by `.github/workflows/images.yml` | Keep. Push to our own `ghcr.io/<owner>/…` (`publish-release.yml` already uses `ghcr.io/<repo>`). |
+| Server, computer and supervisor images | Closed and pulled; `images.yml:161-203` only pins digests | New Dockerfiles in Phase 1 and Phase 2. Add them to `.github/published-images.json` so CI builds, signs (cosign) and pins them like the harnesses. |
+| **Helm charts** `openbot` and `openbot-bundle` | **Not in the repo.** `publish-release.yml:447-456` fetches them by digest from what the closed images published (`scripts/release-files.sh`). `openbot-bundle` installs **Intelligence**, which needs a trial or production licence. Both install the **management agent**, which reports to CopilotKit. | **Write our own chart, `kyros`, under `deploy/helm/`** (new phase 2b, about 2–3 weeks): server Deployment + Service + Ingress/HTTPRoute, Postgres (Bitnami/CloudNativePG subchart, or external), generated Secrets (`KEY_ENCRYPTION_KEY`, tokens), optional harness Deployments, supervisor with RBAC to create computer pods, NetworkPolicies mirroring the Compose isolation, optional embeddings server (TEI) for memory. No Intelligence, no management agent by default. |
+| Computers on Kubernetes | Inside the closed server and supervisor: one pod per person or Isolated Bot, selected by `COMPUTER_SANDBOX_NAMESPACE` and `COMPUTER_SANDBOX_IDLE_AFTER` (`docs/configuration.md:967-968`) | `kyros-supervisor` gets two back ends behind one interface: the Docker API (Compose and Desktop) and the Kubernetes API (pods, a PVC per workspace, idle suspend). Also open to Daytona, E2B or Modal later. |
+| Desktop's local cluster | k3d exists only to run the local Intelligence | Removed in Phase 5. Desktop goes back to plain Podman or Docker Compose. |
+| Upgrades | `docs/kubernetes-upgrades.md` and `managed-upgrades.md` assume the management agent and CopilotKit's service | Plain `helm upgrade`. The server runs its own migrations at start, as it does today. Keep `release-policy.json` and the release manifest, signed with our own keys. |
+
+---
+
 ## 5. Risks and open questions
 
 - **Size.** 482 operations is a lot. Without strict subsetting (501 plus capability flags), Phase 1
